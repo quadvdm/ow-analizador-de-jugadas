@@ -23,6 +23,7 @@ import os
 import math
 import json
 from datetime import datetime
+from pathlib import Path
 
 # ── Configuración ──────────────────────────────────────────────────────────────
 SCREEN_W, SCREEN_H = 1280, 800
@@ -51,6 +52,27 @@ HEROES = [
 
 ROLE_COLORS = {"tank": (100,149,237), "damage": (220,80,60), "support": (80,200,120)}
 
+HERO_ROLE_HINTS = {
+    "ana": "support", "ashe": "damage", "baptiste": "support", "bastion": "damage",
+    "brigitte": "support", "cassidy": "damage", "doomfist": "tank", "dva": "tank",
+    "echo": "damage", "freja": "damage", "genji": "damage", "hanzo": "damage",
+    "hazard": "tank", "illari": "support", "junker_queen": "tank", "juno": "support",
+    "kiriko": "support", "lifeweaver": "support", "lucio": "support", "mauga": "tank",
+    "mei": "damage", "mercy": "support", "moira": "support", "orisa": "tank",
+    "pharah": "damage", "ramattra": "tank", "reaper": "damage", "reinhardt": "tank",
+    "roadhog": "tank", "sigma": "tank", "sojourn": "damage", "soldier_76": "damage",
+    "sombra": "damage", "symmetra": "damage", "torbjorn": "damage", "tracer": "damage",
+    "venture": "damage", "widowmaker": "damage", "winston": "tank", "wrecking_ball": "tank",
+    "zarya": "tank", "zenyatta": "support",
+}
+
+DEFAULT_TEAM1_PREFS = ["reinhardt", "soldier_76", "cassidy", "ana", "lucio"]
+DEFAULT_TEAM2_PREFS = ["dva", "tracer", "hanzo", "mercy", "kiriko"]
+
+ACTIVE_MAP_KEY = "kings_row"
+ACTIVE_MAP_NAME = "KING'S ROW - PUNTO A"
+ROLE_FILTERS = [("tank", "TANK"), ("damage", "DPS"), ("support", "SUPPORT")]
+
 
 # ── Helpers de imagen ──────────────────────────────────────────────────────────
 def load_image(path, size):
@@ -59,6 +81,10 @@ def load_image(path, size):
         return pygame.transform.smoothscale(img, size)
     except Exception:
         return None
+
+
+def key_to_name(key):
+    return " ".join(part.capitalize() for part in key.replace("-", "_").split("_"))
 
 
 def make_placeholder(color, size, label, font_small):
@@ -123,31 +149,37 @@ class TacticsBoard:
 
         self.clock = pygame.time.Clock()
 
+        self.selected_icon_idx = None
+        self.hero_list_scroll = 0
+        self.hero_option_rects = []
+        self.role_filter_rects = []
+        self.current_role_filter = "tank"
+
+        self.hero_library = self._build_hero_library()
+
         # ── Mapa ──
-        self.map_surf = load_image("maps/map.png", (MAP_AREA.w, MAP_AREA.h))
+        self.map_surf = self._load_topdown_map()
         if self.map_surf is None:
             self.map_surf = self._make_default_map()
 
         # ── Íconos de héroes ──
         self.icons = []   # lista de dicts con pos, surf, team, name
-        for i, hero in enumerate(HEROES):
-            img = load_image(f"heroes/{hero['name'].lower()}.png", (ICON_SIZE, ICON_SIZE))
-            if img is None:
-                img = make_placeholder(hero["color"], (ICON_SIZE, ICON_SIZE),
-                                       hero["name"], self.font_small)
+        default_keys = self._build_default_lineup_keys()
+        for i, hero_key in enumerate(default_keys):
+            hero_data = self._hero_data_from_key(hero_key)
             team = 1 if i < 5 else 2
-            # posición inicial en el panel
-            panel_x = PANEL_AREA.x + 30 + (i % 2) * 110
-            panel_y = 60 + (i // 2) * 70
             self.icons.append({
-                "name": hero["name"],
-                "role": hero["role"],
-                "color": hero["color"],
-                "surf": img,
-                "pos": [panel_x, panel_y],
+                "name": hero_data["name"],
+                "hero_key": hero_data["key"],
+                "role": hero_data["role"],
+                "color": hero_data["color"],
+                "surf": hero_data["surf"],
+                "pos": [0, 0],
                 "team": team,
-                "on_map": False,
+                "on_map": True,
             })
+
+        self._place_default_formation()
 
         # ── Estado ──
         self.dragging     = None   # índice del ícono arrastrado
@@ -164,29 +196,161 @@ class TacticsBoard:
         self.active_team  = 1      # equipo activo para flechas
         self.show_help    = True
 
+    def _build_hero_library(self):
+        library = {}
+        hero_dir = Path("assets/images/heroes")
+        exts = {".png", ".jpg", ".jpeg", ".webp"}
+
+        if hero_dir.exists():
+            for file in sorted(hero_dir.iterdir()):
+                if not file.is_file() or file.suffix.lower() not in exts:
+                    continue
+                key = file.stem.lower().replace("-", "_")
+                role = HERO_ROLE_HINTS.get(key, "damage")
+                color = ROLE_COLORS.get(role, (180, 180, 180))
+                img = load_image(str(file), (ICON_SIZE, ICON_SIZE))
+                if img is None:
+                    img = make_placeholder(color, (ICON_SIZE, ICON_SIZE), key_to_name(key), self.font_small)
+                library[key] = {
+                    "key": key,
+                    "name": key_to_name(key),
+                    "role": role,
+                    "color": color,
+                    "surf": img,
+                }
+
+        if not library:
+            for hero in HEROES:
+                key = hero["name"].lower().replace(".", "").replace(" ", "_")
+                img = make_placeholder(hero["color"], (ICON_SIZE, ICON_SIZE), hero["name"], self.font_small)
+                library[key] = {
+                    "key": key,
+                    "name": hero["name"],
+                    "role": hero["role"],
+                    "color": hero["color"],
+                    "surf": img,
+                }
+
+        return library
+
+    def _load_topdown_map(self):
+        exts = {".png", ".jpg", ".jpeg", ".webp"}
+        tokens = ("topdown", "top_down", "overhead", "minimap", "tactical", "cenital")
+        preferred = []
+        generic = []
+        for map_dir in (Path("assets/images/maps"), Path("maps")):
+            if not map_dir.exists():
+                continue
+            for file in sorted(map_dir.iterdir()):
+                if not file.is_file() or file.suffix.lower() not in exts:
+                    continue
+                stem = file.stem.lower()
+                if ACTIVE_MAP_KEY in stem:
+                    preferred.append(file)
+                elif any(token in stem for token in tokens):
+                    generic.append(file)
+
+        for file in preferred + generic:
+            img = load_image(str(file), (MAP_AREA.w, MAP_AREA.h))
+            if img is not None:
+                return img
+        return None
+
+    def _hero_data_from_key(self, key):
+        if key in self.hero_library:
+            return self.hero_library[key]
+        for data in self.hero_library.values():
+            return data
+        fallback = HEROES[0]
+        img = make_placeholder(fallback["color"], (ICON_SIZE, ICON_SIZE), fallback["name"], self.font_small)
+        return {
+            "key": fallback["name"].lower(),
+            "name": fallback["name"],
+            "role": fallback["role"],
+            "color": fallback["color"],
+            "surf": img,
+        }
+
+    def _pick_first_available(self, preferred_keys, used):
+        for key in preferred_keys:
+            if key in self.hero_library and key not in used:
+                return key
+        for key in sorted(self.hero_library.keys()):
+            if key not in used:
+                return key
+        return sorted(self.hero_library.keys())[0]
+
+    def _build_default_lineup_keys(self):
+        used = set()
+        lineup = []
+        for prefs in (DEFAULT_TEAM1_PREFS, DEFAULT_TEAM2_PREFS):
+            team_pick = []
+            for pref in prefs:
+                key = self._pick_first_available([pref], used)
+                team_pick.append(key)
+                used.add(key)
+            lineup.extend(team_pick)
+        return lineup
+
+    def _place_default_formation(self):
+        team_slots = {
+            1: [(460, 400), (340, 280), (340, 360), (340, 440), (340, 520)],
+            2: [(564, 400), (684, 280), (684, 360), (684, 440), (684, 520)],
+        }
+
+        for team in (1, 2):
+            team_icons = [ic for ic in self.icons if ic["team"] == team]
+            team_icons.sort(key=lambda ic: 0 if ic["role"] == "tank" else (1 if ic["role"] == "damage" else 2))
+            for i, ic in enumerate(team_icons[:5]):
+                sx, sy = team_slots[team][i]
+                ic["pos"] = [sx, sy]
+                ic["on_map"] = True
+
+    def _assign_hero_to_icon(self, icon_idx, hero_key):
+        data = self._hero_data_from_key(hero_key)
+        ic = self.icons[icon_idx]
+        ic["hero_key"] = data["key"]
+        ic["name"] = data["name"]
+        ic["role"] = data["role"]
+        ic["color"] = data["color"]
+        ic["surf"] = data["surf"]
+
     # ── Mapa por defecto ──────────────────────────────────────────────────────
     def _make_default_map(self):
         surf = pygame.Surface((MAP_AREA.w, MAP_AREA.h))
-        surf.fill((28, 35, 28))
-        # cuadrícula sutil
-        for x in range(0, MAP_AREA.w, 64):
-            pygame.draw.line(surf, (40,50,40), (x,0), (x, MAP_AREA.h))
-        for y in range(0, MAP_AREA.h, 64):
-            pygame.draw.line(surf, (40,50,40), (0,y), (MAP_AREA.w, y))
-        # zonas simuladas
-        zones = [
-            ((200,150,300,200), (50,70,50), "SPAWN A"),
-            ((600,300,160,160), (70,55,30), "OBJETIVO"),
-            ((700,550,280,180), (50,70,50), "SPAWN B"),
+        surf.fill((43, 52, 58))
+
+        # Rejilla cenital para ubicar héroes con precisión.
+        for x in range(0, MAP_AREA.w, 48):
+            col = (62, 72, 78) if x % 96 else (72, 84, 92)
+            pygame.draw.line(surf, col, (x, 0), (x, MAP_AREA.h), 1)
+        for y in range(0, MAP_AREA.h, 48):
+            col = (62, 72, 78) if y % 96 else (72, 84, 92)
+            pygame.draw.line(surf, col, (0, y), (MAP_AREA.w, y), 1)
+
+        lanes = [
+            (pygame.Rect(40, 300, 320, 190), (70, 90, 95), "SPAWN DEF"),
+            (pygame.Rect(330, 320, 170, 150), (92, 108, 112), "PASILLO"),
+            (pygame.Rect(490, 300, 110, 190), (132, 117, 78), "PUNTO"),
+            (pygame.Rect(600, 320, 170, 150), (92, 108, 112), "PASILLO"),
+            (pygame.Rect(750, 300, 234, 190), (95, 78, 72), "SPAWN ATK"),
         ]
-        for rect_data, color, label in zones:
-            r = pygame.Rect(*rect_data)
-            pygame.draw.rect(surf, color, r, border_radius=8)
-            pygame.draw.rect(surf, (80,120,80), r, 2, border_radius=8)
-            txt = self.font_small.render(label, True, (180,220,180))
-            surf.blit(txt, txt.get_rect(center=r.center))
-        # título del mapa
-        txt = self.font_big.render("HANAMURA – PUNTO A", True, (120,160,120))
+        for rect, color, label in lanes:
+            pygame.draw.rect(surf, color, rect, border_radius=10)
+            pygame.draw.rect(surf, (180, 196, 205), rect, 2, border_radius=10)
+            txt = self.font_small.render(label, True, (228, 236, 242))
+            surf.blit(txt, txt.get_rect(center=rect.center))
+
+        covers = [
+            pygame.Rect(280, 260, 60, 30), pygame.Rect(280, 510, 60, 30),
+            pygame.Rect(680, 260, 60, 30), pygame.Rect(680, 510, 60, 30),
+            pygame.Rect(510, 230, 70, 35), pygame.Rect(510, 535, 70, 35),
+        ]
+        for c in covers:
+            pygame.draw.rect(surf, (32, 38, 44), c, border_radius=6)
+            pygame.draw.rect(surf, (104, 118, 126), c, 1, border_radius=6)
+
+        txt = self.font_big.render(f"{ACTIVE_MAP_NAME} - TOP-DOWN", True, (228, 236, 242))
         surf.blit(txt, (MAP_AREA.w//2 - txt.get_width()//2, 10))
         return surf
 
@@ -299,6 +463,8 @@ class TacticsBoard:
         # título
         t = self.font_big.render("TACTICS BOARD", True, (180,200,220))
         panel.blit(t, (PANEL_AREA.w//2 - t.get_width()//2, 10))
+        map_title = self.font_small.render(ACTIVE_MAP_NAME, True, (130, 170, 190))
+        panel.blit(map_title, (PANEL_AREA.w//2 - map_title.get_width()//2, 30))
 
         # selector de equipo activo para flechas
         y0 = 40
@@ -321,8 +487,72 @@ class TacticsBoard:
         pygame.draw.line(panel, (60,70,80), (10, 94), (PANEL_AREA.w-10, 94))
 
         # lista de héroes en panel
-        t3 = self.font_small.render("Arrastrá los héroes al mapa:", True, (120,140,160))
+        t3 = self.font_small.render("Click icono + elegir heroe:", True, (120,140,160))
         panel.blit(t3, (10, 100))
+
+        self.hero_option_rects = []
+        self.role_filter_rects = []
+        selected_name = "Ninguno"
+        if self.selected_icon_idx is not None:
+            selected_name = self.icons[self.selected_icon_idx]["name"]
+        t4 = self.font_small.render(f"Seleccionado: {selected_name}", True, (200, 220, 230))
+        panel.blit(t4, (10, 120))
+
+        # Filtros por categoría de rol
+        filter_y = 142
+        btn_w = 74
+        for i, (role, label) in enumerate(ROLE_FILTERS):
+            bx = 10 + i * 80
+            rect_rel = pygame.Rect(bx, filter_y, btn_w, 22)
+            selected = self.current_role_filter == role
+            base_col = ROLE_COLORS[role]
+            pygame.draw.rect(panel, base_col if selected else (36, 44, 55), rect_rel, border_radius=4)
+            if not selected:
+                pygame.draw.rect(panel, base_col, rect_rel, 1, border_radius=4)
+            txt = self.font_small.render(label, True, (22, 22, 22) if selected else (210, 220, 230))
+            panel.blit(txt, (rect_rel.x + rect_rel.w//2 - txt.get_width()//2, rect_rel.y + 4))
+            self.role_filter_rects.append((pygame.Rect(PANEL_AREA.x + rect_rel.x,
+                                                       PANEL_AREA.y + rect_rel.y,
+                                                       rect_rel.w,
+                                                       rect_rel.h), role))
+
+        start_y = 171
+        row_h = 24
+        visible_rows = 9
+        hero_keys = sorted([k for k, v in self.hero_library.items() if v["role"] == self.current_role_filter])
+        max_scroll = max(0, len(hero_keys) - visible_rows)
+        self.hero_list_scroll = max(0, min(self.hero_list_scroll, max_scroll))
+
+        if self.selected_icon_idx is None:
+            hint = self.font_small.render("Selecciona una ficha primero", True, (120, 140, 160))
+            panel.blit(hint, (10, start_y))
+        elif not hero_keys:
+            hint = self.font_small.render("No hay heroes en esta categoria", True, (120, 140, 160))
+            panel.blit(hint, (10, start_y))
+        else:
+            for row in range(visible_rows):
+                idx = self.hero_list_scroll + row
+                if idx >= len(hero_keys):
+                    break
+                key = hero_keys[idx]
+                hero = self.hero_library[key]
+                by = start_y + row * row_h
+                rect_rel = pygame.Rect(10, by, PANEL_AREA.w - 20, row_h - 2)
+                is_current = self.icons[self.selected_icon_idx].get("hero_key") == key
+                pygame.draw.rect(panel, (46, 62, 78) if is_current else (28, 36, 48), rect_rel, border_radius=4)
+                pygame.draw.rect(panel, hero["color"], rect_rel, 1, border_radius=4)
+                text = self.font_small.render(hero["name"], True, (235, 235, 235))
+                panel.blit(text, (rect_rel.x + 8, rect_rel.y + 5))
+                self.hero_option_rects.append((pygame.Rect(PANEL_AREA.x + rect_rel.x,
+                                                           PANEL_AREA.y + rect_rel.y,
+                                                           rect_rel.w,
+                                                           rect_rel.h), key))
+
+            if max_scroll > 0:
+                scroll_info = self.font_small.render(
+                    f"Rueda: {self.hero_list_scroll+1}/{max_scroll+1}", True, (130, 150, 170)
+                )
+                panel.blit(scroll_info, (10, start_y + visible_rows * row_h + 4))
 
         self.screen.blit(panel, PANEL_AREA.topleft)
 
@@ -404,12 +634,34 @@ class TacticsBoard:
                     now = pygame.time.get_ticks()
 
                     if event.button == 1:
+                        handled_click = False
+
                         # Botones de equipo en panel
                         for ti, rect in enumerate(getattr(self, "_team_btn_rects", [])):
                             if rect.collidepoint(pos):
                                 self.active_team = ti + 1
+                                handled_click = True
                                 break
-                        else:
+
+                        # Filtro por categoría (Tank / DPS / Support)
+                        if not handled_click:
+                            for rect, role in getattr(self, "role_filter_rects", []):
+                                if rect.collidepoint(pos):
+                                    self.current_role_filter = role
+                                    self.hero_list_scroll = 0
+                                    handled_click = True
+                                    break
+
+                        # Selector de héroes en panel
+                        if not handled_click and self.selected_icon_idx is not None:
+                            for rect, hero_key in getattr(self, "hero_option_rects", []):
+                                if rect.collidepoint(pos):
+                                    self._push_history()
+                                    self._assign_hero_to_icon(self.selected_icon_idx, hero_key)
+                                    handled_click = True
+                                    break
+
+                        if not handled_click:
                             # Doble click → nota
                             if (now - last_click_time < DBL_CLICK_MS and
                                     math.hypot(pos[0]-last_click_pos[0], pos[1]-last_click_pos[1]) < 20
@@ -422,6 +674,7 @@ class TacticsBoard:
                                 idx = self._icon_at(pos)
                                 if idx is not None and not self.typing_note:
                                     self._push_history()
+                                    self.selected_icon_idx = idx
                                     self.dragging    = idx
                                     ic = self.icons[idx]
                                     self.drag_offset = (ic["pos"][0]-pos[0], ic["pos"][1]-pos[1])
@@ -438,6 +691,12 @@ class TacticsBoard:
                             else:
                                 self.drawing_arrow = True
                                 self.arrow_start   = pos
+
+                    elif event.button in (4, 5):
+                        # Rueda del mouse para scroll de lista de héroes en panel
+                        if PANEL_AREA.collidepoint(pos) and self.selected_icon_idx is not None:
+                            delta = -1 if event.button == 4 else 1
+                            self.hero_list_scroll += delta
 
                 # ── Mouse up ──
                 elif event.type == pygame.MOUSEBUTTONUP:
