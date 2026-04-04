@@ -4,9 +4,12 @@ Overwatch Tactics Board
 Controles:
   - Arrastrar íconos   : Click izquierdo sobre un ícono y mover
   - Dibujar flecha     : Click derecho, arrastrar y soltar
+    - Flecha de movimiento: Alt + click izquierdo en héroe y arrastrar
   - Agregar nota       : Doble click en área vacía → escribir → Enter
   - Deshacer           : Ctrl+Z
   - Guardar imagen     : Ctrl+S
+    - Cambiar de mapa    : M (Shift+M para volver)
+    - Mostrar/Ocultar panel: TAB
   - Cambiar equipo     : Click en el ícono del equipo (panel lateral)
   - Borrar flecha      : Click derecho sobre una flecha existente
 
@@ -27,11 +30,15 @@ from pathlib import Path
 
 # ── Configuración ──────────────────────────────────────────────────────────────
 SCREEN_W, SCREEN_H = 1280, 800
-MAP_AREA   = pygame.Rect(0, 0, 1024, 800)
-PANEL_AREA = pygame.Rect(1024, 0, 256, 800)
+PANEL_W = 256
+MAP_AREA   = pygame.Rect(0, 0, SCREEN_W, SCREEN_H)
+PANEL_AREA = pygame.Rect(SCREEN_W - PANEL_W, 0, PANEL_W, SCREEN_H)
 ICON_SIZE  = 52
-ARROW_COLOR_T1 = (66, 200, 245)   # azul OW – equipo 1
-ARROW_COLOR_T2 = (255, 80,  80)   # rojo      – equipo 2
+ARROW_COLOR_T1 = (57, 255, 20)    # verde fluo – equipo 1
+ARROW_COLOR_T2 = (255, 36,  36)   # rojo fluo  – equipo 2
+ARROW_WIDTH_MAIN = 12
+ARROW_WIDTH_MOVE = 10
+ARROW_WIDTH_PREVIEW = 8
 BG_PANEL   = (18, 22, 30)
 BG_MAP     = (30, 35, 45)
 FONT_NAME  = None   # usa fuente por defecto de pygame
@@ -69,8 +76,7 @@ HERO_ROLE_HINTS = {
 DEFAULT_TEAM1_PREFS = ["reinhardt", "soldier_76", "cassidy", "ana", "lucio"]
 DEFAULT_TEAM2_PREFS = ["dva", "tracer", "hanzo", "mercy", "kiriko"]
 
-ACTIVE_MAP_KEY = "kings_row"
-ACTIVE_MAP_NAME = "KING'S ROW - PUNTO A"
+DEFAULT_MAP_NAME = "MAP OVERVIEW"
 ROLE_FILTERS = [("tank", "TANK"), ("damage", "DPS"), ("support", "SUPPORT")]
 
 
@@ -85,6 +91,22 @@ def load_image(path, size):
 
 def key_to_name(key):
     return " ".join(part.capitalize() for part in key.replace("-", "_").split("_"))
+
+
+def map_stem_to_name(stem):
+    ignored_tokens = {
+        "topdown", "top", "down", "top_down", "overhead", "minimap",
+        "tactical", "cenital", "overview", "map", "ow", "ow2", "overwatch",
+    }
+    parts = stem.replace("-", "_").lower().split("_")
+    cleaned = [part for part in parts if part and part not in ignored_tokens]
+    if not cleaned:
+        cleaned = ["overview"]
+    return " ".join(cleaned).upper()
+
+
+def clamp(value, low, high):
+    return max(low, min(high, value))
 
 
 def make_placeholder(color, size, label, font_small):
@@ -117,7 +139,7 @@ def draw_arrow(surf, start, end, color, width=3):
     pygame.draw.line(surf, color, start, end, width)
     # cabeza
     angle = math.atan2(dy, dx)
-    head_len = 16
+    head_len = max(22, width * 4)
     head_angle = math.radians(30)
     for side in (-1, 1):
         ax = end[0] - head_len * math.cos(angle - side * head_angle)
@@ -157,9 +179,22 @@ class TacticsBoard:
 
         self.hero_library = self._build_hero_library()
 
-        # ── Mapa ──
-        self.map_surf = self._load_topdown_map()
-        if self.map_surf is None:
+        # ── Mapas ──
+        self.available_maps = self._discover_maps()
+        self.active_map_idx = 0
+        self.active_map_name = DEFAULT_MAP_NAME
+        self.map_surf = None
+        self.zoom = 1.0
+        self.min_zoom = 0.55
+        self.max_zoom = 2.4
+        self.camera = [MAP_AREA.w / 2, MAP_AREA.h / 2]
+        self.panning = False
+        self.pan_last_mouse = (0, 0)
+        if self.available_maps:
+            self._set_active_map(self._get_default_map_index())
+        else:
+            print("[!] No se encontraron map overviews validos en assets/images/maps o maps.")
+            print("    Usa nombres con tokens como: topdown, overview, overhead, minimap, cenital.")
             self.map_surf = self._make_default_map()
 
         # ── Íconos de héroes ──
@@ -184,9 +219,15 @@ class TacticsBoard:
         # ── Estado ──
         self.dragging     = None   # índice del ícono arrastrado
         self.drag_offset  = (0, 0)
+        self.dragging_team_indices = []
+        self.drag_team_start_mouse = None
+        self.drag_team_start_positions = {}
         self.arrows       = []     # [(start, end, team)]
+        self.move_arrows  = []     # [{"icon_idx": int, "end": (x, y)}]
         self.drawing_arrow= False
         self.arrow_start  = None
+        self.drawing_move_arrow = False
+        self.move_arrow_icon_idx = None
         self.arrow_team   = 1
         self.notes        = []     # [(x, y, texto)]
         self.typing_note  = False
@@ -195,11 +236,13 @@ class TacticsBoard:
         self.history      = []     # para undo
         self.active_team  = 1      # equipo activo para flechas
         self.show_help    = True
+        self.show_panel   = True
+        self._team_btn_rects = []
 
     def _build_hero_library(self):
         library = {}
         hero_dir = Path("assets/images/heroes")
-        exts = {".png", ".jpg", ".jpeg", ".webp"}
+        exts = {".png", ".jpg", ".jpeg", ".webp", ".jfif"}
 
         if hero_dir.exists():
             for file in sorted(hero_dir.iterdir()):
@@ -233,11 +276,14 @@ class TacticsBoard:
 
         return library
 
-    def _load_topdown_map(self):
+    def _discover_maps(self):
         exts = {".png", ".jpg", ".jpeg", ".webp"}
-        tokens = ("topdown", "top_down", "overhead", "minimap", "tactical", "cenital")
-        preferred = []
-        generic = []
+        tokens = (
+            "topdown", "top_down", "overhead", "minimap", "tactical", "cenital",
+            "overview", "top-view", "topview", "birdview", "birdseye",
+        )
+        overview_files = []
+
         for map_dir in (Path("assets/images/maps"), Path("maps")):
             if not map_dir.exists():
                 continue
@@ -245,16 +291,74 @@ class TacticsBoard:
                 if not file.is_file() or file.suffix.lower() not in exts:
                     continue
                 stem = file.stem.lower()
-                if ACTIVE_MAP_KEY in stem:
-                    preferred.append(file)
-                elif any(token in stem for token in tokens):
-                    generic.append(file)
+                if any(token in stem for token in tokens) or stem.isdigit():
+                    overview_files.append(file)
 
-        for file in preferred + generic:
+        maps = []
+        for file in overview_files:
             img = load_image(str(file), (MAP_AREA.w, MAP_AREA.h))
             if img is not None:
-                return img
-        return None
+                maps.append({
+                    "path": file,
+                    "stem": file.stem.lower(),
+                    "name": map_stem_to_name(file.stem),
+                    "surf": img,
+                })
+        return maps
+
+    def _get_default_map_index(self):
+        for i, data in enumerate(self.available_maps):
+            if data.get("stem") == "1":
+                return i
+        return 0
+
+    def _set_active_map(self, idx):
+        if not self.available_maps:
+            return
+        self.active_map_idx = idx % len(self.available_maps)
+        active = self.available_maps[self.active_map_idx]
+        self.active_map_name = active["name"]
+        self.map_surf = active["surf"]
+
+    def _cycle_map(self, step=1):
+        if not self.available_maps:
+            return
+        self._set_active_map(self.active_map_idx + step)
+
+    def _clamp_camera(self):
+        half_w = MAP_AREA.w / (2 * self.zoom)
+        half_h = MAP_AREA.h / (2 * self.zoom)
+        if half_w >= MAP_AREA.w / 2:
+            self.camera[0] = MAP_AREA.w / 2
+        else:
+            self.camera[0] = clamp(self.camera[0], half_w, MAP_AREA.w - half_w)
+
+        if half_h >= MAP_AREA.h / 2:
+            self.camera[1] = MAP_AREA.h / 2
+        else:
+            self.camera[1] = clamp(self.camera[1], half_h, MAP_AREA.h - half_h)
+
+    def _world_to_screen(self, pos):
+        x = (pos[0] - self.camera[0]) * self.zoom + MAP_AREA.w / 2
+        y = (pos[1] - self.camera[1]) * self.zoom + MAP_AREA.h / 2
+        return (int(x), int(y))
+
+    def _screen_to_world(self, pos):
+        x = (pos[0] - MAP_AREA.w / 2) / self.zoom + self.camera[0]
+        y = (pos[1] - MAP_AREA.h / 2) / self.zoom + self.camera[1]
+        return (x, y)
+
+    def _zoom_at_screen_pos(self, mouse_pos, zoom_factor):
+        old_zoom = self.zoom
+        new_zoom = clamp(old_zoom * zoom_factor, self.min_zoom, self.max_zoom)
+        if abs(new_zoom - old_zoom) < 1e-6:
+            return
+
+        world_before = self._screen_to_world(mouse_pos)
+        self.zoom = new_zoom
+        self.camera[0] = world_before[0] - (mouse_pos[0] - MAP_AREA.w / 2) / self.zoom
+        self.camera[1] = world_before[1] - (mouse_pos[1] - MAP_AREA.h / 2) / self.zoom
+        self._clamp_camera()
 
     def _hero_data_from_key(self, key):
         if key in self.hero_library:
@@ -350,7 +454,7 @@ class TacticsBoard:
             pygame.draw.rect(surf, (32, 38, 44), c, border_radius=6)
             pygame.draw.rect(surf, (104, 118, 126), c, 1, border_radius=6)
 
-        txt = self.font_big.render(f"{ACTIVE_MAP_NAME} - TOP-DOWN", True, (228, 236, 242))
+        txt = self.font_big.render(f"{self.active_map_name} - TOP-DOWN", True, (228, 236, 242))
         surf.blit(txt, (MAP_AREA.w//2 - txt.get_width()//2, 10))
         return surf
 
@@ -359,6 +463,7 @@ class TacticsBoard:
         state = {
             "icons":  [(ic["pos"][0], ic["pos"][1], ic["on_map"]) for ic in self.icons],
             "arrows": list(self.arrows),
+            "move_arrows": list(self.move_arrows),
             "notes":  list(self.notes),
         }
         self.history.append(state)
@@ -373,6 +478,7 @@ class TacticsBoard:
             ic["pos"]    = [state["icons"][i][0], state["icons"][i][1]]
             ic["on_map"] = state["icons"][i][2]
         self.arrows = state["arrows"]
+        self.move_arrows = state.get("move_arrows", [])
         self.notes  = state["notes"]
 
     # ── Hit-test ──────────────────────────────────────────────────────────────
@@ -391,52 +497,121 @@ class TacticsBoard:
                 return i
         return None
 
+    def _move_arrow_at(self, pos, threshold=10):
+        for i, data in enumerate(self.move_arrows):
+            icon_idx = data["icon_idx"]
+            if not (0 <= icon_idx < len(self.icons)):
+                continue
+            start = tuple(self.icons[icon_idx]["pos"])
+            end = data["end"]
+            if point_to_segment_dist(pos, start, end) < threshold:
+                return i
+        return None
+
+    def _set_move_arrow(self, icon_idx, end_pos):
+        for data in self.move_arrows:
+            if data["icon_idx"] == icon_idx:
+                data["end"] = end_pos
+                return
+        self.move_arrows.append({"icon_idx": icon_idx, "end": end_pos})
+
     # ── Dibujo ────────────────────────────────────────────────────────────────
     def draw(self):
         # mapa
-        self.screen.blit(self.map_surf, MAP_AREA.topleft)
+        scaled_w = max(1, int(MAP_AREA.w * self.zoom))
+        scaled_h = max(1, int(MAP_AREA.h * self.zoom))
+        scaled_map = pygame.transform.smoothscale(self.map_surf, (scaled_w, scaled_h))
+        map_top_left = self._world_to_screen((0, 0))
+        self.screen.blit(scaled_map, map_top_left)
 
         # flechas guardadas
         for s, e, team in self.arrows:
             color = ARROW_COLOR_T1 if team == 1 else ARROW_COLOR_T2
-            draw_arrow(self.screen, s, e, color)
+            draw_arrow(
+                self.screen,
+                self._world_to_screen(s),
+                self._world_to_screen(e),
+                color,
+                max(6, int(ARROW_WIDTH_MAIN * self.zoom)),
+            )
+
+        # flechas de movimiento por héroe (ancladas al ícono)
+        for data in self.move_arrows:
+            icon_idx = data["icon_idx"]
+            if not (0 <= icon_idx < len(self.icons)):
+                continue
+            ic = self.icons[icon_idx]
+            start = tuple(ic["pos"])
+            end = data["end"]
+            color = ARROW_COLOR_T1 if ic["team"] == 1 else ARROW_COLOR_T2
+            draw_arrow(
+                self.screen,
+                self._world_to_screen(start),
+                self._world_to_screen(end),
+                color,
+                max(5, int(ARROW_WIDTH_MOVE * self.zoom)),
+            )
 
         # flecha en construcción
         if self.drawing_arrow and self.arrow_start:
-            mx, my = pygame.mouse.get_pos()
+            mx, my = self._screen_to_world(pygame.mouse.get_pos())
             color = ARROW_COLOR_T1 if self.active_team == 1 else ARROW_COLOR_T2
-            draw_arrow(self.screen, self.arrow_start, (mx, my), color, 2)
+            draw_arrow(
+                self.screen,
+                self._world_to_screen(self.arrow_start),
+                self._world_to_screen((mx, my)),
+                color,
+                max(4, int(ARROW_WIDTH_PREVIEW * self.zoom)),
+            )
+
+        # preview de flecha de movimiento
+        if self.drawing_move_arrow and self.move_arrow_icon_idx is not None:
+            if 0 <= self.move_arrow_icon_idx < len(self.icons):
+                mx, my = self._screen_to_world(pygame.mouse.get_pos())
+                ic = self.icons[self.move_arrow_icon_idx]
+                color = ARROW_COLOR_T1 if ic["team"] == 1 else ARROW_COLOR_T2
+                draw_arrow(
+                    self.screen,
+                    self._world_to_screen(tuple(ic["pos"])),
+                    self._world_to_screen((mx, my)),
+                    color,
+                    max(4, int(ARROW_WIDTH_PREVIEW * self.zoom)),
+                )
 
         # notas
         for nx, ny, txt in self.notes:
+            sx, sy = self._world_to_screen((nx, ny))
             bg = pygame.Surface((len(txt)*8+10, 22), pygame.SRCALPHA)
             bg.fill((0,0,0,160))
-            self.screen.blit(bg, (nx, ny-11))
+            self.screen.blit(bg, (sx, sy-11))
             t = self.font_note.render(txt, True, (255,240,100))
-            self.screen.blit(t, (nx+5, ny-9))
+            self.screen.blit(t, (sx+5, sy-9))
 
         # nota en edición
         if self.typing_note and self.note_pos:
+            sx, sy = self._world_to_screen(self.note_pos)
             display = self.note_text + "|"
             bg = pygame.Surface((max(120, len(display)*8+10), 24), pygame.SRCALPHA)
             bg.fill((0,0,0,200))
-            self.screen.blit(bg, (self.note_pos[0], self.note_pos[1]-12))
+            self.screen.blit(bg, (sx, sy-12))
             t = self.font_note.render(display, True, (255,240,100))
-            self.screen.blit(t, (self.note_pos[0]+4, self.note_pos[1]-10))
+            self.screen.blit(t, (sx+4, sy-10))
 
         # íconos
         for ic in self.icons:
-            x, y = ic["pos"]
-            half = ICON_SIZE // 2
+            x, y = self._world_to_screen(ic["pos"])
+            icon_px = max(30, int(ICON_SIZE * self.zoom))
+            half = icon_px // 2
+            icon_surf = pygame.transform.smoothscale(ic["surf"], (icon_px, icon_px))
             # sombra
-            shadow = pygame.Surface((ICON_SIZE+8, ICON_SIZE+8), pygame.SRCALPHA)
-            pygame.draw.circle(shadow, (0,0,0,100), (ICON_SIZE//2+4, ICON_SIZE//2+6), half+2)
+            shadow = pygame.Surface((icon_px+8, icon_px+8), pygame.SRCALPHA)
+            pygame.draw.circle(shadow, (0,0,0,100), (icon_px//2+4, icon_px//2+6), half+2)
             self.screen.blit(shadow, (x-half-4, y-half-2))
             # ícono
-            self.screen.blit(ic["surf"], (x-half, y-half))
+            self.screen.blit(icon_surf, (x-half, y-half))
             # anillo de equipo
             ring_color = ARROW_COLOR_T1 if ic["team"] == 1 else ARROW_COLOR_T2
-            pygame.draw.circle(self.screen, ring_color, (x,y), half+2, 3)
+            pygame.draw.circle(self.screen, ring_color, (x,y), half+2, max(2, int(3*self.zoom)))
             # nombre
             name_surf = self.font_small.render(ic["name"], True, (255,255,255))
             nx2 = x - name_surf.get_width()//2
@@ -447,7 +622,12 @@ class TacticsBoard:
             self.screen.blit(name_surf, (nx2, ny2+1))
 
         # panel lateral
-        self._draw_panel()
+        if self.show_panel:
+            self._draw_panel()
+        else:
+            self.hero_option_rects = []
+            self.role_filter_rects = []
+            self._team_btn_rects = []
 
         # ayuda
         if self.show_help:
@@ -463,8 +643,11 @@ class TacticsBoard:
         # título
         t = self.font_big.render("TACTICS BOARD", True, (180,200,220))
         panel.blit(t, (PANEL_AREA.w//2 - t.get_width()//2, 10))
-        map_title = self.font_small.render(ACTIVE_MAP_NAME, True, (130, 170, 190))
+        map_title = self.font_small.render(self.active_map_name, True, (130, 170, 190))
         panel.blit(map_title, (PANEL_AREA.w//2 - map_title.get_width()//2, 30))
+
+        map_help = self.font_small.render("M: cambiar mapa", True, (110, 135, 160))
+        panel.blit(map_help, (10, 78))
 
         # selector de equipo activo para flechas
         y0 = 40
@@ -567,10 +750,16 @@ class TacticsBoard:
         lines = [
             "Controles:",
             "  Drag izq  → mover héroe",
+            "  Drag héroe del equipo activo → mover equipo",
             "  Drag der  → dibujar flecha",
+            "  Alt+Drag izq → flecha movimiento",
             "  Dbl-click → añadir nota",
             "  Ctrl+Z    → deshacer",
             "  Ctrl+S    → guardar PNG",
+            "  M / Shift+M → mapa +/-",
+            "  Rueda mouse → zoom mapa",
+            "  Rueda presionada + drag → mover vista",
+            "  TAB       → mostrar/ocultar panel",
             "  H         → ocultar ayuda",
         ]
         w = 210; h = len(lines)*18 + 14
@@ -625,26 +814,34 @@ class TacticsBoard:
                             self._undo()
                         elif event.key == pygame.K_s and (mods & pygame.KMOD_CTRL):
                             self.save_screenshot()
+                        elif event.key == pygame.K_m:
+                            self._cycle_map(-1 if (mods & pygame.KMOD_SHIFT) else 1)
+                        elif event.key == pygame.K_TAB:
+                            self.show_panel = not self.show_panel
                         elif event.key == pygame.K_h:
                             self.show_help = not self.show_help
 
                 # ── Mouse down ──
                 elif event.type == pygame.MOUSEBUTTONDOWN:
                     pos = event.pos
+                    world_pos = self._screen_to_world(pos)
                     now = pygame.time.get_ticks()
 
                     if event.button == 1:
                         handled_click = False
+                        mods = pygame.key.get_mods()
+                        panel_contains = self.show_panel and PANEL_AREA.collidepoint(pos)
 
                         # Botones de equipo en panel
-                        for ti, rect in enumerate(getattr(self, "_team_btn_rects", [])):
-                            if rect.collidepoint(pos):
-                                self.active_team = ti + 1
-                                handled_click = True
-                                break
+                        if panel_contains:
+                            for ti, rect in enumerate(getattr(self, "_team_btn_rects", [])):
+                                if rect.collidepoint(pos):
+                                    self.active_team = ti + 1
+                                    handled_click = True
+                                    break
 
                         # Filtro por categoría (Tank / DPS / Support)
-                        if not handled_click:
+                        if panel_contains and not handled_click:
                             for rect, role in getattr(self, "role_filter_rects", []):
                                 if rect.collidepoint(pos):
                                     self.current_role_filter = role
@@ -653,7 +850,7 @@ class TacticsBoard:
                                     break
 
                         # Selector de héroes en panel
-                        if not handled_click and self.selected_icon_idx is not None:
+                        if panel_contains and not handled_click and self.selected_icon_idx is not None:
                             for rect, hero_key in getattr(self, "hero_option_rects", []):
                                 if rect.collidepoint(pos):
                                     self._push_history()
@@ -666,48 +863,101 @@ class TacticsBoard:
                             if (now - last_click_time < DBL_CLICK_MS and
                                     math.hypot(pos[0]-last_click_pos[0], pos[1]-last_click_pos[1]) < 20
                                     and MAP_AREA.collidepoint(pos)
-                                    and self._icon_at(pos) is None):
+                                    and not panel_contains
+                                    and self._icon_at(world_pos) is None):
                                 self.typing_note = True
-                                self.note_pos    = pos
+                                self.note_pos    = world_pos
                                 self.note_text   = ""
                             else:
-                                idx = self._icon_at(pos)
-                                if idx is not None and not self.typing_note:
-                                    self._push_history()
+                                idx = self._icon_at(world_pos)
+                                if idx is not None and not self.typing_note and not panel_contains:
                                     self.selected_icon_idx = idx
-                                    self.dragging    = idx
-                                    ic = self.icons[idx]
-                                    self.drag_offset = (ic["pos"][0]-pos[0], ic["pos"][1]-pos[1])
+                                    if mods & pygame.KMOD_ALT:
+                                        self.drawing_move_arrow = True
+                                        self.move_arrow_icon_idx = idx
+                                    else:
+                                        self._push_history()
+                                        if self.icons[idx]["team"] == self.active_team:
+                                            self.dragging = None
+                                            self.dragging_team_indices = [
+                                                i for i, ic in enumerate(self.icons)
+                                                if ic["team"] == self.active_team
+                                            ]
+                                            self.drag_team_start_mouse = pos
+                                            self.drag_team_start_positions = {
+                                                i: tuple(self.icons[i]["pos"]) for i in self.dragging_team_indices
+                                            }
+                                        else:
+                                            self.dragging_team_indices = []
+                                            self.drag_team_start_mouse = None
+                                            self.drag_team_start_positions = {}
+                                            self.dragging    = idx
+                                            ic = self.icons[idx]
+                                            self.drag_offset = (ic["pos"][0]-world_pos[0], ic["pos"][1]-world_pos[1])
                         last_click_time = now
                         last_click_pos  = pos
 
                     elif event.button == 3:
                         # Click der → borrar flecha o iniciar dibujo
-                        if MAP_AREA.collidepoint(pos):
-                            ai = self._arrow_at(pos)
-                            if ai is not None:
+                        panel_contains = self.show_panel and PANEL_AREA.collidepoint(pos)
+                        if MAP_AREA.collidepoint(pos) and not panel_contains:
+                            mi = self._move_arrow_at(world_pos)
+                            if mi is not None:
                                 self._push_history()
-                                self.arrows.pop(ai)
+                                self.move_arrows.pop(mi)
                             else:
-                                self.drawing_arrow = True
-                                self.arrow_start   = pos
+                                ai = self._arrow_at(world_pos)
+                                if ai is not None:
+                                    self._push_history()
+                                    self.arrows.pop(ai)
+                                else:
+                                    self.drawing_arrow = True
+                                    self.arrow_start   = world_pos
+
+                    elif event.button == 2:
+                        panel_contains = self.show_panel and PANEL_AREA.collidepoint(pos)
+                        if MAP_AREA.collidepoint(pos) and not panel_contains:
+                            self.panning = True
+                            self.pan_last_mouse = pos
 
                     elif event.button in (4, 5):
                         # Rueda del mouse para scroll de lista de héroes en panel
-                        if PANEL_AREA.collidepoint(pos) and self.selected_icon_idx is not None:
+                        if self.show_panel and PANEL_AREA.collidepoint(pos) and self.selected_icon_idx is not None:
                             delta = -1 if event.button == 4 else 1
                             self.hero_list_scroll += delta
+                        else:
+                            self._zoom_at_screen_pos(pos, 1.1 if event.button == 4 else 1/1.1)
 
                 # ── Mouse up ──
                 elif event.type == pygame.MOUSEBUTTONUP:
-                    if event.button == 1 and self.dragging is not None:
-                        ic = self.icons[self.dragging]
-                        ic["on_map"] = MAP_AREA.collidepoint(ic["pos"])
-                        self.dragging = None
+                    if event.button == 1:
+                        world_end = self._screen_to_world(event.pos)
+                        if self.dragging_team_indices:
+                            for idx in self.dragging_team_indices:
+                                self.icons[idx]["on_map"] = MAP_AREA.collidepoint(self.icons[idx]["pos"])
+                            self.dragging_team_indices = []
+                            self.drag_team_start_mouse = None
+                            self.drag_team_start_positions = {}
+
+                        if self.dragging is not None:
+                            ic = self.icons[self.dragging]
+                            ic["on_map"] = MAP_AREA.collidepoint(ic["pos"])
+                            self.dragging = None
+
+                        if self.drawing_move_arrow and self.move_arrow_icon_idx is not None:
+                            end = world_end
+                            if MAP_AREA.collidepoint(event.pos):
+                                icon_pos = self.icons[self.move_arrow_icon_idx]["pos"]
+                                if math.hypot(end[0]-icon_pos[0], end[1]-icon_pos[1]) > 20:
+                                    self._push_history()
+                                    self._set_move_arrow(self.move_arrow_icon_idx, end)
+                            self.drawing_move_arrow = False
+                            self.move_arrow_icon_idx = None
 
                     elif event.button == 3 and self.drawing_arrow:
-                        end = event.pos
-                        if MAP_AREA.collidepoint(end) and self.arrow_start:
+                        end = self._screen_to_world(event.pos)
+                        panel_contains = self.show_panel and PANEL_AREA.collidepoint(event.pos)
+                        if MAP_AREA.collidepoint(event.pos) and not panel_contains and self.arrow_start:
                             if math.hypot(end[0]-self.arrow_start[0],
                                           end[1]-self.arrow_start[1]) > 20:
                                 self._push_history()
@@ -715,10 +965,29 @@ class TacticsBoard:
                         self.drawing_arrow = False
                         self.arrow_start   = None
 
+                    elif event.button == 2:
+                        self.panning = False
+
                 # ── Mouse move ──
                 elif event.type == pygame.MOUSEMOTION:
-                    if self.dragging is not None:
-                        pos = event.pos
+                    if self.panning:
+                        dx = event.pos[0] - self.pan_last_mouse[0]
+                        dy = event.pos[1] - self.pan_last_mouse[1]
+                        self.camera[0] -= dx / self.zoom
+                        self.camera[1] -= dy / self.zoom
+                        self._clamp_camera()
+                        self.pan_last_mouse = event.pos
+
+                    if self.dragging_team_indices and self.drag_team_start_mouse is not None:
+                        world_pos = self._screen_to_world(event.pos)
+                        world_start = self._screen_to_world(self.drag_team_start_mouse)
+                        dx = world_pos[0] - world_start[0]
+                        dy = world_pos[1] - world_start[1]
+                        for idx in self.dragging_team_indices:
+                            sx, sy = self.drag_team_start_positions[idx]
+                            self.icons[idx]["pos"] = [sx + dx, sy + dy]
+                    elif self.dragging is not None:
+                        pos = self._screen_to_world(event.pos)
                         ic = self.icons[self.dragging]
                         ic["pos"] = [pos[0]+self.drag_offset[0],
                                      pos[1]+self.drag_offset[1]]
